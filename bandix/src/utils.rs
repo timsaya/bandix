@@ -34,7 +34,7 @@ pub mod format_utils {
 pub mod network_utils {
 
     use anyhow::Result;
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::fs;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::process::Command;
@@ -347,33 +347,143 @@ pub mod network_utils {
         (ip[full_bytes] & mask) == (prefix[full_bytes] & mask)
     }
 
-    /// 获取IPv6 address information for a specific interface
-    /// Returns a list of (IPv6 address, prefix length) tuples
-    pub fn get_interface_ipv6_info(interface: &str) -> Vec<([u8; 16], u8)> {
-        let mut ipv6_addresses = Vec::new();
+    fn normalize_ipv6_prefix(address: Ipv6Addr, prefix_len: u8) -> Option<([u8; 16], u8)> {
+        if prefix_len == 0 || prefix_len > 128 {
+            return None;
+        }
 
-        if let Ok(output) = Command::new("ip").args(["-6", "addr", "show", interface]).output() {
-            let output_str = String::from_utf8_lossy(&output.stdout);
-            for line in output_str.lines() {
-                // Look for "inet6 <addr>/<prefix_len> scope ..."
-                if line.trim().starts_with("inet6 ") {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 2 {
-                        let addr_with_prefix = parts[1];
-                        let addr_parts: Vec<&str> = addr_with_prefix.split('/').collect();
-                        if addr_parts.len() == 2 {
-                            if let Ok(ipv6) = Ipv6Addr::from_str(addr_parts[0]) {
-                                if let Ok(prefix_len) = addr_parts[1].parse::<u8>() {
-                                    ipv6_addresses.push((ipv6.octets(), prefix_len));
-                                }
-                            }
-                        }
-                    }
+        let mut octets = address.octets();
+        let full_bytes = (prefix_len / 8) as usize;
+        let remaining_bits = prefix_len % 8;
+        if remaining_bits != 0 {
+            octets[full_bytes] &= 0xffu8 << (8 - remaining_bits);
+        }
+        let clear_from = full_bytes + if remaining_bits != 0 { 1 } else { 0 };
+        octets[clear_from..].fill(0);
+
+        Some((octets, prefix_len))
+    }
+
+    fn parse_ipv6_address_prefixes(output: &str) -> Vec<([u8; 16], u8)> {
+        output
+            .lines()
+            .filter(|line| line.trim().starts_with("inet6 "))
+            .filter_map(|line| {
+                let addr_with_prefix = line.split_whitespace().nth(1)?;
+                let (address, prefix_len) = addr_with_prefix.split_once('/')?;
+                let address = Ipv6Addr::from_str(address).ok()?;
+                let prefix_len = prefix_len.parse::<u8>().ok()?;
+                normalize_ipv6_prefix(address, prefix_len)
+            })
+            .collect()
+    }
+
+    fn parse_ipv6_route_subnets(output: &str) -> Vec<([u8; 16], u8)> {
+        let mut blocks: Vec<Vec<&str>> = Vec::new();
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            if line.len() != line.trim_start().len() {
+                if let Some(block) = blocks.last_mut() {
+                    block.push(trimmed);
+                }
+            } else {
+                blocks.push(vec![trimmed]);
+            }
+        }
+
+        let mut subnets = BTreeSet::new();
+        for block in blocks {
+            let Some(route) = block.first() else {
+                continue;
+            };
+            let destination = route.split_whitespace().next().unwrap_or("");
+            if matches!(destination, "default" | "unreachable" | "blackhole" | "prohibit" | "throw") {
+                continue;
+            }
+
+            // Routes with a gateway or multiple nexthops may describe forwarded
+            // prefixes. Source-qualified routes are also too broad for matching
+            // all LAN device addresses.
+            if block
+                .iter()
+                .flat_map(|line| line.split_whitespace())
+                .any(|token| matches!(token, "via" | "nexthop" | "from"))
+            {
+                continue;
+            }
+
+            let Some((address, prefix_len)) = destination.split_once('/') else {
+                continue;
+            };
+            let Ok(address) = Ipv6Addr::from_str(address) else {
+                continue;
+            };
+            let Ok(prefix_len) = prefix_len.parse::<u8>() else {
+                continue;
+            };
+            // /128 routes identify individual neighbors, not an on-link LAN.
+            if prefix_len == 0 || prefix_len >= 128 {
+                continue;
+            }
+            let Some(prefix) = normalize_ipv6_prefix(address, prefix_len) else {
+                continue;
+            };
+            if matches!(
+                classify_ipv6_address(&prefix.0),
+                Ipv6AddressType::GlobalUnicast | Ipv6AddressType::UniqueLocal | Ipv6AddressType::LinkLocal
+            ) {
+                subnets.insert(prefix);
+            }
+        }
+
+        subnets.into_iter().collect()
+    }
+
+    fn merge_ipv6_prefixes(address_output: &str, route_output: Option<&str>) -> Vec<([u8; 16], u8)> {
+        let mut prefixes = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        for prefix in parse_ipv6_address_prefixes(address_output) {
+            if seen.insert(prefix) {
+                prefixes.push(prefix);
+            }
+        }
+
+        if let Some(route_output) = route_output {
+            for prefix in parse_ipv6_route_subnets(route_output) {
+                if seen.insert(prefix) {
+                    prefixes.push(prefix);
                 }
             }
         }
 
-        ipv6_addresses
+        // Interface addresses stay ahead of route-only fallbacks because the
+        // eBPF consumer only installs the first 16 IPv6 prefixes.
+        prefixes
+    }
+
+    /// 获取IPv6 address information for a specific interface
+    /// Returns interface prefixes followed by direct on-link route prefixes.
+    pub fn get_interface_ipv6_info(interface: &str) -> Vec<([u8; 16], u8)> {
+        let address_output = Command::new("ip")
+            .args(["-6", "addr", "show", interface])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        let route_output = Command::new("ip")
+            .args(["-6", "route", "show", "dev", interface])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+
+        merge_ipv6_prefixes(&address_output, route_output.as_deref())
     }
 
     /// 获取IPv6 neighbor table (similar to ARP for IPv4) (with caching)
@@ -656,6 +766,80 @@ pub mod network_utils {
             assert!(is_ipv6_in_prefix(&inside, &inside, 128));
             assert!(!is_ipv6_in_prefix(&inside, &prefix, 0));
             assert!(!is_ipv6_in_prefix(&inside, &prefix, 129));
+        }
+
+        #[test]
+        fn delegated_lan_route_supplies_prefix_without_interface_gua() {
+            use std::net::Ipv6Addr;
+            use std::str::FromStr;
+
+            let address_output = r#"
+2: lan0: <BROADCAST,MULTICAST,UP,LOWER_UP>
+    inet6 fe80::1234:5678:9abc:def0/64 scope link
+"#;
+            let route_output = r#"
+2001:db8:10::45/64 proto ra metric 1024 pref medium
+2001:db8:20::/64 via fe80::1 proto static metric 1024 pref medium
+default via fe80::1 proto ra metric 1024 pref medium
+"#;
+
+            assert_eq!(
+                merge_ipv6_prefixes(address_output, Some(route_output)),
+                vec![
+                    (Ipv6Addr::from_str("fe80::").unwrap().octets(), 64),
+                    (Ipv6Addr::from_str("2001:db8:10::").unwrap().octets(), 64),
+                ]
+            );
+        }
+
+        #[test]
+        fn direct_route_prefixes_are_normalized_and_deduplicated() {
+            use std::net::Ipv6Addr;
+            use std::str::FromStr;
+
+            let route_output = r#"
+2001:db8:10::45/64 proto ra metric 1024 pref medium
+2001:db8:10::/64 proto static metric 512 pref medium
+2001:db8:20::/64 metric 1024 pref medium
+	nexthop via fe80::1 dev lan0 weight 1
+	nexthop via fe80::2 dev lan0 weight 1
+2001:db8:30::/64 from 2001:db8:aaaa::/64 proto static metric 512 pref medium
+2001:db8:40::1/128 proto static metric 512 pref medium
+2001:db8:50::/64 dev lan0 proto static metric 512 pref medium
+unreachable 2001:db8:60::/48 dev lo proto static metric 2147483647 pref medium
+blackhole 2001:db8:70::/48 proto static metric 1024 pref medium
+prohibit 2001:db8:80::/48 proto static metric 1024 pref medium
+throw 2001:db8:90::/48 proto static metric 1024 pref medium
+ff00::/8 dev lan0 proto static metric 512 pref medium
+default via fe80::1 proto ra metric 1024 pref medium
+"#;
+
+            assert_eq!(
+                parse_ipv6_route_subnets(route_output),
+                vec![
+                    (Ipv6Addr::from_str("2001:db8:10::").unwrap().octets(), 64),
+                    (Ipv6Addr::from_str("2001:db8:50::").unwrap().octets(), 64),
+                ]
+            );
+        }
+
+        #[test]
+        fn address_prefixes_stay_ahead_and_route_failure_uses_addresses_only() {
+            use std::net::Ipv6Addr;
+            use std::str::FromStr;
+
+            let address_output = r#"
+    inet6 2001:db8:10::abcd/64 scope global
+    inet6 fe80::abcd/64 scope link
+"#;
+
+            assert_eq!(
+                merge_ipv6_prefixes(address_output, None),
+                vec![
+                    (Ipv6Addr::from_str("2001:db8:10::").unwrap().octets(), 64),
+                    (Ipv6Addr::from_str("fe80::").unwrap().octets(), 64),
+                ]
+            );
         }
 
         #[test]
